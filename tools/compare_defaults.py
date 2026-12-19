@@ -18,6 +18,10 @@ equal Seurat's or appear in one of two tables below, with the reason:
 call time, :data:`KNOWN_DIVERGENCES` for a real difference kept on purpose or not
 yet fixed. An entry that stops describing a live difference is an error too, so
 neither table can quietly outlive what it excuses.
+
+The report also lists R arguments without a Python counterpart. Newly
+unevaluated defaults fail the check until they can be compared or their
+exact spellings are recorded in ``KNOWN_UNPARSED_DEFAULTS``.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parent.parent
 REFERENCE = ROOT / "tests" / "data" / "seurat_formals.json"
@@ -139,12 +144,35 @@ FUNCTION_RENAMES: dict[str, dict[str, str]] = {
     "truecell.mixscape_lda": {"assay": "de_assay", "pc.assay": "assay"},
 }
 
+#: For an R argument with no Python counterpart, use FUNCTION_RENAMES to name
+#: an equivalent parameter or record the reason here under the original R name.
+MISSING_ARGUMENT_REASONS: dict[tuple[str, str], str] = {
+    ("truecell.find_markers", "fc.slot"): "No separate fold-change layer selector is exposed.",
+}
+
+#: Already-known defaults the literal parser cannot evaluate. Both spellings
+#: are recorded so a changed default at an existing argument is still reported.
+KNOWN_UNPARSED_DEFAULTS: dict[tuple[str, str], tuple[str, str]] = {
+    ("truecell.sctransform", "clip_range"): (
+        "c(-sqrt(x = ncol(x = object[[assay]])/30), sqrt(x = ncol(x = object[[assay]])/30))",
+        "None",
+    ),
+    ("truecell.run_umap", "assay"): ("DefaultAssay(object = object)", "None"),
+    ("truecell.find_neighbors", "compute_snn"): ("!return.neighbor", "None"),
+    ("truecell.multiseq_demux", "qrange"): ("seq(from = 0.1, to = 0.9, by = 0.05)", "None"),
+    ("truecell.dot_plot", "cols"): ('c("lightgrey", "blue")', "('lightgrey', 'blue')"),
+}
+
 #: Arguments that change what is printed, never what is computed.
 IGNORED: frozenset[str] = frozenset({"verbose"})
 
 #: (function, argument) -> why the two defaults are the same value spelled
 #: differently. Only for a default that resolves to Seurat's at call time.
 EQUIVALENT: dict[tuple[str, str], str] = {
+    ("truecell.find_integration_anchors", "dims"):
+        "The count 30 means the first 30 dimensions, the same selection as 1:30.",
+    ("truecell.find_transfer_anchors", "dims"):
+        "The count 30 means the first 30 dimensions, the same selection as 1:30.",
     ("truecell.find_markers", "layer"):
         "None reads the data layer (markers._get_expression_matrix), Seurat's default.",
     ("truecell.find_all_markers", "layer"):
@@ -171,6 +199,20 @@ EQUIVALENT: dict[tuple[str, str], str] = {
 
 #: (function, argument) -> why truecell's default differs from Seurat's.
 KNOWN_DIVERGENCES: dict[tuple[str, str], str] = {
+    ("truecell.run_tsne", "dims"):
+        "None takes all columns of the selected reduction; Seurat selects the first five.",
+    ("truecell.score_jackstraw", "dims"):
+        "None scores all available columns; Seurat selects the first five.",
+    ("truecell.find_neighbors", "dims"):
+        "None uses all available columns; Seurat selects the first ten.",
+    ("truecell.find_transfer_anchors", "k_filter"):
+        "The truecell default uses a 200-neighbor filter; Seurat's NA disables the filter.",
+    ("truecell.feature_plot", "min_cutoff"):
+        "Seurat's default is NA; truecell uses a zero lower bound when the cutoff is None.",
+    ("truecell.feature_plot", "max_cutoff"):
+        "Seurat's default is NA; truecell uses the largest plotted value for a None upper cutoff.",
+    ("truecell.viz_dim_loadings", "dims"):
+        "The Python default displays the first two dimensions; Seurat displays five.",
     # -- Kept on purpose.
     ("truecell.find_integration_anchors", "reference"):
         "Seurat's NULL integrates every pair along a guide tree (BuildSampleTree), "
@@ -254,8 +296,8 @@ KNOWN_DIVERGENCES: dict[tuple[str, str], str] = {
     ("truecell.spatial_feature_plot", "alpha"):
         "Seurat's c(1, 1) is a range for alpha scaled by value; truecell takes one alpha.",
     ("truecell.variable_feature_plot", "log"):
-        "Seurat's NULL uses a log axis only for vst or SCT variance columns; truecell "
-        "always does.",
+        "Seurat uses NULL; truecell defaults to True but keeps linear axes for "
+        "standardized variance and for values already on a log scale.",
 }
 
 
@@ -268,7 +310,7 @@ _MISSING = object()
 
 @dataclass(frozen=True)
 class Unparsed:
-    """A default this comparison does not evaluate, such as ``1:10`` or ``ncol(x)``."""
+    """A default this comparison does not evaluate, such as ``ncol(x)``."""
 
     text: str
 
@@ -317,7 +359,7 @@ def r_value(text: str | None):
         return _MISSING
     text = text.strip()
     literals = {"TRUE": True, "T": True, "FALSE": False, "F": False, "NULL": None,
-                "Inf": math.inf, "-Inf": -math.inf}
+                "NA": math.nan, "Inf": math.inf, "-Inf": -math.inf}
     if text in literals:
         return literals[text]
     if (m := re.fullmatch(r'"(.*)"', text)):
@@ -325,6 +367,10 @@ def r_value(text: str | None):
         return re.sub(r'\\(.)', lambda e: _R_ESCAPES.get(e.group(1), e.group(1)), m.group(1))
     if re.fullmatch(r"-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?L?", text):
         return float(text.rstrip("L"))
+    if (m := re.fullmatch(r"([+-]?\d{1,10})L?\s*:\s*([+-]?\d{1,10})L?", text)):
+        start, stop = map(int, m.groups())
+        step = 1 if start <= stop else -1
+        return range(start, stop + step, step)
     if (m := re.fullmatch(r"(-?[\d.]+)\s*/\s*([\d.]+)", text)):
         return float(m.group(1)) / float(m.group(2))
     if (m := re.fullmatch(r"c\((.*)\)", text)):
@@ -354,7 +400,10 @@ def _same(r, py) -> bool:
     if isinstance(r, Choice):
         r = r.first
     if isinstance(r, float) and isinstance(py, float):
-        return r == py or math.isclose(r, py, rel_tol=1e-12, abs_tol=0.0)
+        return (r == py or (math.isnan(r) and math.isnan(py))
+                or math.isclose(r, py, rel_tol=1e-12, abs_tol=0.0))
+    if isinstance(r, range) and isinstance(py, tuple):
+        return len(r) == len(py) and all(_same(float(a), b) for a, b in zip(r, py))
     if isinstance(r, tuple) and isinstance(py, tuple):
         return len(r) == len(py) and all(_same(a, b) for a, b in zip(r, py))
     return type(r) is type(py) and r == py
@@ -375,7 +424,7 @@ class Mismatch:
     argument: str
     r_default: str
     py_default: str
-    kind: str          # "different" | "python requires it"
+    kind: str          # "different" | "python requires it" | "unparsed"
 
     @property
     def key(self) -> tuple[str, str]:
@@ -390,16 +439,22 @@ def load_reference(path: Path = REFERENCE) -> dict:
     return json.loads(Path(path).read_text())
 
 
-def compare(reference: dict) -> tuple[list[Mismatch], dict[str, int]]:
-    """Every shared argument whose defaults differ, plus counts of what was skipped.
+class ComparisonStats(TypedDict):
+    functions: int
+    compared: int
+    unparsed: int
+    skipped_defaults: list[Mismatch]
+    missing_arguments: list[tuple[str, str]]
 
-    Not a mismatch: an argument only one side has, a default truecell supplies
-    where R has none (a call that runs in R already passes it), and a default
-    either side spells in a form this does not evaluate.
-    """
+
+def compare(reference: dict) -> tuple[list[Mismatch], ComparisonStats]:
+    """Compare shared defaults and record why some R arguments were not compared."""
     formals = reference["functions"]
     mismatches: list[Mismatch] = []
-    stats = {"functions": 0, "compared": 0, "unparsed": 0}
+    stats: ComparisonStats = {
+        "functions": 0, "compared": 0, "unparsed": 0,
+        "skipped_defaults": [], "missing_arguments": [],
+    }
     for dotted, specs in FUNCTIONS.items():
         params = inspect.signature(_python_function(dotted)).parameters
         merged: dict[str, str | None] = {}
@@ -416,25 +471,36 @@ def compare(reference: dict) -> tuple[list[Mismatch], dict[str, int]]:
                 continue
             py_name = target[r_name]
             if py_name not in params:
+                stats["missing_arguments"].append((dotted, r_name))
                 continue
             if r_name in renames and any(
                     other not in renames and target[other] == py_name for other in merged):
                 # A renamed alias beside the formal it renames, as the deprecated
                 # `slot` sits beside `layer`: the real formal holds the default.
                 continue
+            if text is None:
+                # The R argument is required, so there's no shared default.
+                continue
             r, py = r_value(text), py_value(params[py_name].default)
+            py_text = repr(params[py_name].default)
             if isinstance(r, Unparsed) or isinstance(py, Unparsed):
                 stats["unparsed"] += 1
-                continue
-            if r is _MISSING:
+                stats["skipped_defaults"].append(Mismatch(dotted, py_name, text, py_text, "unparsed"))
                 continue
             stats["compared"] += 1
-            py_text = repr(params[py_name].default)
             if py is _MISSING:
                 mismatches.append(Mismatch(dotted, py_name, text, "(required)", "python requires it"))
             elif not _same(r, py):
                 mismatches.append(Mismatch(dotted, py_name, text, py_text, "different"))
     return mismatches, stats
+
+
+def unexpected_unparsed(skipped: list[Mismatch]) -> list[Mismatch]:
+    """Return unevaluated defaults that were not recorded at either spelling."""
+    return [
+        item for item in skipped
+        if KNOWN_UNPARSED_DEFAULTS.get(item.key) != (item.r_default, item.py_default)
+    ]
 
 
 def missing_functions(reference: dict) -> list[str]:
@@ -488,6 +554,14 @@ def main(argv: list[str] | None = None) -> int:
     problems = missing_functions(reference)
     for problem in problems:
         print(f"  NOT FOUND   {problem}")
+    new_skips = unexpected_unparsed(stats["skipped_defaults"])
+    for item in stats["skipped_defaults"]:
+        status = "NEW SKIP" if item in new_skips else "SKIPPED"
+        print(f"  {status:<11} {item}")
+    for function, argument in stats["missing_arguments"]:
+        why = MISSING_ARGUMENT_REASONS.get((function, argument))
+        suffix = f" — {why}" if why else ""
+        print(f"  NOT PORTED  {function.split('.')[-1]}({argument}){suffix}")
     for m in mismatches:
         if m.key in EQUIVALENT or m.key in KNOWN_DIVERGENCES:
             if args.all:
@@ -497,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  UNEXPLAINED {m}")
     for key in stale(mismatches):
         print(f"  STALE       {key[0].split('.')[-1]}({key[1]}) no longer differs; remove its entry")
-    bad = len(unexplained(mismatches)) + len(stale(mismatches)) + len(problems)
+    bad = len(unexplained(mismatches)) + len(stale(mismatches)) + len(problems) + len(new_skips)
     print(f"{len(mismatches)} differences, {len(mismatches) - len(unexplained(mismatches))} explained, "
           f"{bad} problem(s)")
     return 1 if bad else 0

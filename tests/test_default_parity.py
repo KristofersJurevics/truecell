@@ -71,6 +71,65 @@ def test_the_comparison_is_not_vacuous(comparison):
     assert ("truecell.dim_plot", "pt_size") in {m.key for m in mismatches}
 
 
+def test_range_default_difference_is_reported(monkeypatch):
+    def python_example(dims=(1, 2)):
+        pass
+
+    name = "truecell.example"
+    monkeypatch.setattr(cd, "FUNCTIONS", {name: ("Example",)})
+    monkeypatch.setattr(cd, "_python_function", lambda _: python_example)
+    reference = {"functions": {"Example": {"dims": "1:3"}}}
+
+    mismatches, stats = cd.compare(reference)
+
+    assert [m.key for m in mismatches] == [(name, "dims")]
+    assert stats["compared"] == 1
+    assert stats["unparsed"] == 0
+
+
+def test_r_na_matches_numeric_missing_value_but_not_null():
+    missing = cd.r_value("NA")
+    assert cd._same(missing, cd.py_value(float("nan")))
+    assert not cd._same(missing, cd.py_value(None))
+
+
+def test_missing_arguments_and_unparsed_defaults_are_named(monkeypatch, capsys):
+    def python_example(value=None):
+        pass
+
+    name = "truecell.example"
+    monkeypatch.setattr(cd, "FUNCTIONS", {name: ("Example",)})
+    monkeypatch.setattr(cd, "_python_function", lambda _: python_example)
+    reference = {
+        "seurat": "test", "seurat_object": "test",
+        "functions": {"Example": {"value": "some_function()", "not.supported": "1"}},
+    }
+
+    _, stats = cd.compare(reference)
+
+    assert stats["missing_arguments"] == [(name, "not.supported")]
+    skipped = stats["skipped_defaults"]
+    assert [item.key for item in skipped] == [(name, "value")]
+    assert cd.unexpected_unparsed(skipped) == skipped
+
+    monkeypatch.setattr(cd, "load_reference", lambda: reference)
+    monkeypatch.setattr(cd, "EQUIVALENT", {})
+    monkeypatch.setattr(cd, "KNOWN_DIVERGENCES", {})
+    assert cd.main([]) == 1
+    output = capsys.readouterr().out
+    assert "NEW SKIP    example(value)" in output
+    assert "NOT PORTED  example(not.supported)" in output
+
+    monkeypatch.setattr(cd, "KNOWN_UNPARSED_DEFAULTS", {(name, "value"): ("some_function()", "None")})
+    assert cd.main([]) == 0
+
+
+def test_no_new_unparsed_defaults(comparison):
+    _, stats = comparison
+    unexpected = cd.unexpected_unparsed(stats["skipped_defaults"])
+    assert not unexpected, "\n".join(f"New unsupported default: {item}" for item in unexpected)
+
+
 @pytest.mark.parametrize("name", ["find_markers", "find_all_markers", "find_conserved_markers"])
 def test_marker_thresholds_are_seurat_5s(name):
     """The miss that prompted the guard, pinned by name too. R: `formals(FindMarkers.default)`
